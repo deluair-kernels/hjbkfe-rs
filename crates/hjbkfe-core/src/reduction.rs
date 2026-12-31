@@ -122,6 +122,10 @@ impl Model {
         {
             return Err("invalid reduction inputs");
         }
+        let diagnostics = self.diagnostics(ss)?;
+        if diagnostics.hjb > 1e-8 || diagnostics.kfe > 1e-9 || diagnostics.mass_error > 1e-9 {
+            return Err("reduction requires stationary solution");
+        }
         let mut q = vec![];
         for m in moments {
             append(&mut q, m.clone(), true)
@@ -266,7 +270,10 @@ fn stable_graph(j: &Matrix, p: usize) -> Result<(Matrix, Matrix)> {
 impl Reduced {
     /// Load a fixed household statistic on distribution coordinates.
     pub fn observation(&self, weights: &[f64]) -> Result<Vec<f64>> {
-        if weights.len() != self.distribution[0].len() {
+        if self.distribution.is_empty()
+            || weights.len() != self.distribution[0].len()
+            || weights.iter().any(|x| !x.is_finite())
+        {
             return Err("observation length");
         }
         let mut h: Vec<_> = self.distribution.iter().map(|q| dot(weights, q)).collect();
@@ -296,15 +303,14 @@ impl Filter {
     pub fn log_likelihood(&self, data: &[f64], h: &[f64], sigma: f64, noise: f64) -> Result<f64> {
         let t = &self.transition;
         let n = t.len();
-        if data.is_empty()
+        if data.iter().all(|y| y.is_nan())
+            || data.iter().any(|y| y.is_infinite())
+            || t.iter().any(|r| r.len() != n)
+            || n == 0
             || h.len() != n
             || sigma < 0.
             || noise <= 0.
-            || ![sigma, noise]
-                .iter()
-                .chain(data)
-                .chain(h)
-                .all(|x| x.is_finite())
+            || ![sigma, noise].iter().chain(h).all(|x| x.is_finite())
         {
             return Err("invalid likelihood input");
         }
@@ -322,22 +328,32 @@ impl Filter {
                 }
             }
             for i in 0..n {
-                for j in 0..n {
-                    cov[i][j] =
-                        dot(&tmp[i], &t[j]) + self.dt * sigma * sigma * t[i][n - 1] * t[j][n - 1]
+                for j in 0..=i {
+                    let a =
+                        dot(&tmp[i], &t[j]) + self.dt * sigma * sigma * t[i][n - 1] * t[j][n - 1];
+                    cov[i][j] = a;
+                    cov[j][i] = a;
                 }
-                ph[i] = dot(&cov[i], h)
+            }
+            if y.is_nan() {
+                std::mem::swap(&mut x, &mut pred);
+                continue;
+            }
+            for i in 0..n {
+                ph[i] = dot(&cov[i], h);
             }
             let s = dot(&ph, h) + noise * noise;
             let e = y - dot(h, &pred);
             if s <= 0. || !s.is_finite() {
                 return Err("invalid innovation variance");
             }
-            ll -= 0.5 * ((std::f64::consts::TAU * s).ln() + e * e / s);
+            ll -= 0.5 * (std::f64::consts::TAU.ln() + s.ln() + e * e / s);
             for i in 0..n {
                 x[i] = pred[i] + ph[i] * e / s;
-                for j in 0..n {
-                    cov[i][j] -= ph[i] * ph[j] / s
+                for j in 0..=i {
+                    let a = cov[i][j] - ph[i] * ph[j] / s;
+                    cov[i][j] = a;
+                    cov[j][i] = a;
                 }
             }
         }
@@ -352,20 +368,37 @@ impl Filter {
             return Err("invalid bound");
         }
         let eval = |x| self.log_likelihood(data, h, x, noise);
-        let (mut lo, mut hi) = (0., upper);
-        for _ in 0..60 {
-            let d = (hi - lo) / 3.;
-            if eval(lo + d)? > eval(hi - d)? {
-                hi -= d
-            } else {
-                lo += d
-            }
-        }
         let mut best = (0., eval(0.)?);
-        for x in [upper, (lo + hi) * 0.5] {
+        let grid = upper / 32.;
+        for i in 1..=32 {
+            let x = grid * i as f64;
             let y = eval(x)?;
             if y > best.1 {
-                best = (x, y)
+                best = (x, y);
+            }
+        }
+        let (mut lo, mut hi) = ((best.0 - grid).max(0.), (best.0 + grid).min(upper));
+        let tau = (5_f64.sqrt() - 1.) / 2.;
+        let (mut l, mut r) = (hi - tau * (hi - lo), lo + tau * (hi - lo));
+        let (mut a, mut b) = (eval(l)?, eval(r)?);
+        for _ in 0..48 {
+            if a > b {
+                hi = r;
+                r = l;
+                b = a;
+                l = hi - tau * (hi - lo);
+                a = eval(l)?;
+            } else {
+                lo = l;
+                l = r;
+                a = b;
+                r = lo + tau * (hi - lo);
+                b = eval(r)?;
+            }
+        }
+        for candidate in [(l, a), (r, b)] {
+            if candidate.1 > best.1 {
+                best = candidate;
             }
         }
         Ok(best)

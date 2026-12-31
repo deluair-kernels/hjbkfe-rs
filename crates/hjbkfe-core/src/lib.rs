@@ -1,6 +1,9 @@
 //! Continuous-time household problems on rectangular grids.
+pub mod empirical;
+pub mod liquid;
 pub mod reduction;
 pub mod stencil;
+use liquid::LiquidSystem;
 pub type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,7 +43,7 @@ impl Default for Model {
         }
     }
 }
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Row {
     pub down: f64,
     pub up: f64,
@@ -66,7 +69,48 @@ pub struct Solution {
     pub policy: Policy,
     pub mass: Vec<f64>,
 }
+#[derive(Debug, serde::Serialize)]
+pub struct Diagnostics {
+    pub hjb: f64,
+    pub kfe: f64,
+    pub mass_error: f64,
+}
 impl Model {
+    /// Re-optimize the supplied value and check stationarity on this exact grid.
+    pub fn diagnostics(&self, s: &Solution) -> Result<Diagnostics> {
+        self.validate()?;
+        let n = self.size();
+        if s.value.len() != n
+            || s.mass.len() != n
+            || s.policy.rows.len() != n
+            || s.mass.iter().any(|x| !x.is_finite() || *x < 0.)
+            || s.value.iter().any(|x| !x.is_finite())
+        {
+            return Err("invalid stationary vectors");
+        }
+        let mut p = self.empty_policy();
+        self.improve(&s.value, &mut p)?;
+        let mut tmp = vec![0.; n];
+        self.apply(&p.rows, &s.value, &mut tmp, false);
+        let mut hjb = 0_f64;
+        for (i, av) in tmp.iter().enumerate() {
+            let e = (self.rho * s.value[i] - p.utility[i] - av).abs();
+            if !e.is_finite() || p.rows[i] != s.policy.rows[i] {
+                return Err("invalid stationary policy");
+            }
+            hjb = hjb.max(e);
+        }
+        self.apply(&p.rows, &s.mass, &mut tmp, true);
+        if tmp.iter().any(|x| !x.is_finite()) {
+            return Err("invalid stationary mass");
+        }
+        Ok(Diagnostics {
+            hjb,
+            kfe: tmp.iter().fold(0_f64, |a, x| a.max(x.abs())),
+            mass_error: (s.mass.iter().sum::<f64>() - 1.).abs(),
+        })
+    }
+
     pub fn size(&self) -> usize {
         2 * self.nb * self.na
     }
@@ -92,7 +136,8 @@ impl Model {
             || self
                 .nb
                 .checked_mul(self.na)
-                .and_then(|n| n.checked_mul(2))
+                .and_then(|n| n.checked_mul(2 * std::mem::size_of::<[f64; 10]>()))
+                .filter(|&bytes| bytes <= isize::MAX as usize)
                 .is_none()
             || ![
                 self.b_min,
@@ -114,16 +159,23 @@ impl Model {
             .all(|x| x.is_finite())
             || self.b_min >= self.b_max
             || self.a_max <= 0.
+            || !self.db().is_finite()
+            || self.db() <= 0.
+            || self.da() <= 0.
+            || !(self.illiquid * self.a_max).is_finite()
+            || !(self.quadratic / self.floor).is_finite()
             || self.rho <= 0.
             || self.gamma <= 0.
             || self.linear < 0.
             || self.quadratic <= 0.
             || self.floor <= 0.
             || self.switch.iter().any(|x| *x <= 0.)
-            || self
-                .income
-                .iter()
-                .any(|y| y + (self.liquid * self.b_min).min(self.liquid * self.b_max) <= 0.)
+            || self.income.iter().any(|y| {
+                [self.b_min, self.b_max].iter().any(|b| {
+                    let cash = y + self.liquid * b;
+                    cash <= 0. || !cash.is_finite()
+                })
+            })
         {
             return Err("invalid grid, preferences, rates or cash flow");
         }
@@ -210,7 +262,13 @@ impl Model {
                     }
                 };
                 let budget = |d: f64| cash - d - self.linear * d.abs() - 0.5 * cost * d * d;
-                let consumption = |p: f64| p.powf(-1. / self.gamma);
+                let consumption = |p: f64| {
+                    if self.gamma == 2. {
+                        1. / p.sqrt()
+                    } else {
+                        p.powf(-1. / self.gamma)
+                    }
+                };
                 let mut kink = None;
                 for forward in [false, true] {
                     let interior = if forward { j + 1 < self.nb } else { j > 0 };
@@ -245,6 +303,9 @@ impl Model {
                                 }
                                 hi *= 2.
                             }
+                            if budget(deposit(hi)) < consumption(hi) {
+                                return (0., 0.);
+                            }
                             let mut lo = 0.;
                             for _ in 0..60 {
                                 let mid = (lo + hi) * 0.5;
@@ -261,7 +322,7 @@ impl Model {
                         c = ck;
                         s = 0.;
                     }
-                    if c <= 0. {
+                    if c <= 0. || !c.is_finite() {
                         continue;
                     }
                     let u = self.utility(c);
@@ -282,7 +343,7 @@ impl Model {
                     }
                 }
             }
-            if !best.is_finite() {
+            if !best.is_finite() || !pol.rows[i].exit().is_finite() {
                 return Err("infeasible or nonfinite Hamiltonian");
             }
         }
@@ -331,7 +392,7 @@ impl Model {
                     *v /= sum
                 }
             }
-            if err < 1e-12 {
+            if err < if shift == 0. { 2e-14 } else { 1e-12 } {
                 return Ok(());
             }
         }
@@ -354,15 +415,25 @@ impl Model {
         let mut rhs = vec![0.; n];
         let mut av = rhs.clone();
         let shift = self.rho + terminal.map_or(0., |(_, dt)| 1. / dt);
+        let mut liquid = LiquidSystem::default();
+        let mut scratch = if self.na == 1 {
+            vec![[0.; 6]; self.nb]
+        } else {
+            Vec::new()
+        };
         for _ in 0..200 {
             self.improve(&v, &mut pol)?;
             self.apply(&pol.rows, &v, &mut av, false);
             let mut residual = 0_f64;
             for i in 0..n {
                 rhs[i] = pol.utility[i] + terminal.map_or(0., |(x, dt)| x[i] / dt);
-                residual = residual.max((rhs[i] + av[i] - shift * v[i]).abs())
+                let error = (rhs[i] + av[i] - shift * v[i]).abs();
+                if !error.is_finite() {
+                    return Err("nonfinite Bellman residual");
+                }
+                residual = residual.max(error)
             }
-            if residual < 1e-9 {
+            if residual < 1e-11 {
                 if v.chunks_exact(self.nb)
                     .any(|row| row.windows(2).any(|pair| pair[1] <= pair[0]))
                 {
@@ -370,7 +441,12 @@ impl Model {
                 }
                 return Ok((v, pol));
             }
-            self.solve(&pol.rows, shift, &rhs, &mut v, false)?;
+            if self.na == 1 {
+                liquid.assemble(&pol.rows, shift, 1., false)?;
+                liquid.solve(&rhs, &mut v, &mut scratch)?;
+            } else {
+                self.solve(&pol.rows, shift, &rhs, &mut v, false)?;
+            }
         }
         Err("policy iteration limit")
     }
@@ -381,7 +457,7 @@ impl Model {
         self.solve(&policy.rows, 0., &vec![0.; n], &mut mass, true)?;
         let mut residual = vec![0.; n];
         self.apply(&policy.rows, &mass, &mut residual, true);
-        if residual.iter().any(|r| r.abs() > 1e-9) {
+        if residual.iter().any(|r| !r.is_finite() || r.abs() > 1e-10) {
             return Err("stationary residual");
         }
         Ok(Solution {
@@ -412,6 +488,7 @@ impl Model {
                 != (self.nb, self.na, self.b_min, self.b_max, self.a_max)
                 || !dt.is_finite()
                 || *dt <= 0.
+                || !(1. / dt).is_finite()
             {
                 return Err("invalid path grid or time step");
             }
@@ -426,12 +503,22 @@ impl Model {
         result.reverse();
         let mut g = initial.to_vec();
         let mut rhs = vec![0.; n];
+        let mut liquid = LiquidSystem::default();
+        let mut scratch = vec![[0.; 6]; self.nb];
         for (s, (m, dt)) in result.iter_mut().zip(path) {
-            for i in 0..n {
-                rhs[i] = g[i] / dt
+            if m.na == 1 {
+                liquid.assemble(&s.policy.rows, 1., *dt, true)?;
+                liquid.solve(&g, &mut rhs, &mut scratch)?;
+                std::mem::swap(&mut g, &mut rhs);
+            } else {
+                for i in 0..n {
+                    rhs[i] = g[i] / dt;
+                }
+                m.solve(&s.policy.rows, 1. / dt, &rhs, &mut g, true)?;
             }
-            m.solve(&s.policy.rows, 1. / dt, &rhs, &mut g, true)?;
-            if (g.iter().sum::<f64>() - 1.).abs() > 1e-8 {
+            if g.iter().any(|v| !v.is_finite() || *v < 0.)
+                || (g.iter().sum::<f64>() - 1.).abs() > 1e-9
+            {
                 return Err("forward mass error");
             }
             s.mass = g.clone()
