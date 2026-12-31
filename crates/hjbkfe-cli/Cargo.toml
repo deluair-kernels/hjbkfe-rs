@@ -1,0 +1,17 @@
+[package]
+name = "hjbkfe-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hjbkfe-core = { path = "../hjbkfe-core" }
+
+[[bin]]
+name = "hjbkfe"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel-bench"
+path = "src/bench.rs"
